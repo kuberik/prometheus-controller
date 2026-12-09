@@ -193,12 +193,14 @@ $(LOCALBIN):
 KUBECTL ?= kubectl
 KIND ?= kind
 KUSTOMIZE ?= $(LOCALBIN)/kustomize
+GIT_CLIFF ?= $(LOCALBIN)/git-cliff
 CONTROLLER_GEN ?= $(LOCALBIN)/controller-gen
 ENVTEST ?= $(LOCALBIN)/setup-envtest
 GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 
 ## Tool Versions
 KUSTOMIZE_VERSION ?= v5.7.1
+GIT_CLIFF_VERSION ?= 2.8.0
 CONTROLLER_TOOLS_VERSION ?= v0.19.0
 
 #ENVTEST_VERSION is the version of controller-runtime release branch to fetch the envtest setup script (i.e. release-0.20)
@@ -244,6 +246,39 @@ $(GOLANGCI_LINT): $(LOCALBIN)
 # $1 - target path with name of binary
 # $2 - package url which can be installed
 # $3 - specific version of package
+.PHONY: git-cliff
+git-cliff: $(GIT_CLIFF) ## Download git-cliff locally if necessary.
+$(GIT_CLIFF): $(LOCALBIN)
+	@[ -f "$(GIT_CLIFF)-$(GIT_CLIFF_VERSION)" ] || { \
+		echo "Downloading git-cliff $(GIT_CLIFF_VERSION)..."; \
+		case "$(shell uname -s)-$(shell uname -m)" in \
+			"Darwin-arm64") \
+				curl -L "https://github.com/orhun/git-cliff/releases/download/v$(GIT_CLIFF_VERSION)/git-cliff-$(GIT_CLIFF_VERSION)-aarch64-apple-darwin.tar.gz" | \
+				tar xz -C $(LOCALBIN) --strip-components=1 git-cliff-$(GIT_CLIFF_VERSION)/git-cliff ;; \
+			"Darwin-x86_64") \
+				curl -L "https://github.com/orhun/git-cliff/releases/download/v$(GIT_CLIFF_VERSION)/git-cliff-$(GIT_CLIFF_VERSION)-x86_64-apple-darwin.tar.gz" | \
+				tar xz -C $(LOCALBIN) --strip-components=1 git-cliff-$(GIT_CLIFF_VERSION)/git-cliff ;; \
+			"Linux-x86_64") \
+				curl -L "https://github.com/orhun/git-cliff/releases/download/v$(GIT_CLIFF_VERSION)/git-cliff-$(GIT_CLIFF_VERSION)-x86_64-unknown-linux-gnu.tar.gz" | \
+				tar xz -C $(LOCALBIN) --strip-components=1 git-cliff-$(GIT_CLIFF_VERSION)/git-cliff ;; \
+			"Linux-aarch64") \
+				curl -L "https://github.com/orhun/git-cliff/releases/download/v$(GIT_CLIFF_VERSION)/git-cliff-$(GIT_CLIFF_VERSION)-aarch64-unknown-linux-gnu.tar.gz" | \
+				tar xz -C $(LOCALBIN) --strip-components=1 git-cliff-$(GIT_CLIFF_VERSION)/git-cliff ;; \
+			*) echo "Unsupported platform: $(shell uname -s)-$(shell uname -m)" && exit 1 ;; \
+		esac; \
+		mv $(GIT_CLIFF) $(GIT_CLIFF)-$(GIT_CLIFF_VERSION); \
+	} ;\
+	ln -sf $(GIT_CLIFF)-$(GIT_CLIFF_VERSION) $(GIT_CLIFF)
+
+# Release notes generation
+.PHONY: changelog
+changelog: git-cliff ## Generate changelog
+	$(GIT_CLIFF) --tag $(VERSION) --output CHANGELOG.md
+
+.PHONY: changelog-current
+changelog-current: git-cliff ## Generate changelog for the current release
+	$(GIT_CLIFF) --latest --strip all --output CHANGELOG-current.md
+
 define go-install-tool
 @[ -f "$(1)-$(3)" ] && [ "$$(readlink -- "$(1)" 2>/dev/null)" = "$(1)-$(3)" ] || { \
 set -e; \
