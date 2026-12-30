@@ -25,13 +25,15 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	kuberikcomv1alpha1 "github.com/kuberik/rollout-controller/api/v1alpha1"
+	"github.com/kuberik/rollout-controller/pkg/bake"
 	obs "github.com/kuberik/rollout-controller/pkg/healthcheck/observation"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -55,12 +57,27 @@ const (
 	AnnotationPrometheusAlertLabels       = "healthcheck.kuberik.com/prometheus-alert-labels"
 	AnnotationPrometheusCredentialsSecret = "healthcheck.kuberik.com/prometheus-credentials-secret"
 	AnnotationRequeueInterval             = "healthcheck.kuberik.com/requeue-interval"
-	AnnotationLastScrapeTime              = "healthcheck.kuberik.com/last-scrape-time"
+	// AnnotationLastScrapeTime is deprecated and no longer written: the window
+	// starts at status.lastEvaluatedTime. It is read once as a fallback.
+	AnnotationLastScrapeTime = "healthcheck.kuberik.com/last-scrape-time"
 
 	// Secret keys for Prometheus credentials
 	SecretKeyToken    = "token"
 	SecretKeyUsername = "username"
 	SecretKeyPassword = "password"
+)
+
+const (
+	// minAlertQueryStep and maxAlertQueryStep bound the resolution of the ALERTS
+	// range query (see alertQueryStep): as fine as one second for a window of
+	// about a minute or less, never coarser than 15s however long the window is.
+	// A firing that lasts at least maxAlertQueryStep is always seen.
+	minAlertQueryStep = time.Second
+	maxAlertQueryStep = 15 * time.Second
+	// maxLookBack bounds how far back a window reaches when this controller has
+	// no record of its previous poll (after a restart) or has not been able to
+	// query for a long time: 24h is 5760 points at maxAlertQueryStep.
+	maxLookBack = 24 * time.Hour
 )
 
 // prometheusQueryResponse represents the response from the Prometheus query API
@@ -108,14 +125,10 @@ func (q *DefaultAlertQuerier) QueryAlerts(ctx context.Context, prometheusURL, qu
 
 	params := url.Values{}
 	params.Set("query", query)
-	params.Set("start", fmt.Sprintf("%d", start.Unix()))
 	params.Set("end", fmt.Sprintf("%d", end.Unix()))
-	// Use step of 1 minute to get reasonable granularity
-	step := end.Sub(start) / 60
-	if step < time.Second {
-		step = time.Second
-	}
-	params.Set("step", fmt.Sprintf("%d", int(step.Seconds())))
+	stepSeconds := int64(alertQueryStep(start, end) / time.Second)
+	params.Set("start", fmt.Sprintf("%d", start.Unix()))
+	params.Set("step", fmt.Sprintf("%d", stepSeconds))
 	u.RawQuery = params.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
@@ -151,7 +164,7 @@ func (q *DefaultAlertQuerier) QueryAlerts(ctx context.Context, prometheusURL, qu
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
-	if result.Status != "success" {
+	if result.Status != statusSuccess {
 		return nil, fmt.Errorf("prometheus query failed: %s (%s)", result.Error, result.ErrorType)
 	}
 
@@ -163,6 +176,47 @@ type PrometheusAlertHealthCheckReconciler struct {
 	client.Client
 	Scheme       *runtime.Scheme
 	AlertQuerier AlertQuerier
+
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+
+	// polled remembers, per check, the end of the last window whose verdict
+	// was persisted. The next window starts there, so the look-back covers
+	// exactly the time since the previous successful evaluation, however long
+	// the check has been steady (a steady check writes no status).
+	polled sync.Map // types.NamespacedName -> time.Time
+}
+
+func (r *PrometheusAlertHealthCheckReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+// lookBackStart is where the window of an evaluation at now begins: the end of
+// the previous persisted poll if this controller has one in memory, else
+// windowStart (after a restart: the last status write, which is the last time
+// anything changed, so nothing since then is unseen), never further back than
+// maxLookBack.
+func (r *PrometheusAlertHealthCheckReconciler) lookBackStart(hc *kuberikcomv1alpha1.HealthCheck, now time.Time, interval time.Duration) time.Time {
+	start := windowStart(hc, now, interval)
+	if t, ok := r.polled.Load(client.ObjectKeyFromObject(hc)); ok {
+		start = t.(time.Time)
+	}
+	if floor := now.Add(-maxLookBack); start.Before(floor) {
+		start = floor
+	}
+	return start
+}
+
+// recordPoll remembers that the window ending at end was evaluated and its
+// verdict persisted. A write that conflicted or failed is not recorded: its
+// verdict was thrown away, so the next window must cover it again.
+func (r *PrometheusAlertHealthCheckReconciler) recordPoll(hc *kuberikcomv1alpha1.HealthCheck, end time.Time, res ctrl.Result, err error) {
+	if err == nil && !res.Requeue { //nolint:staticcheck // SA1019: the reconcile asks for the start over this way
+		r.polled.Store(client.ObjectKeyFromObject(hc), end)
+	}
 }
 
 // +kubebuilder:rbac:groups=kuberik.com,resources=healthchecks,verbs=get;list;watch;update;patch
@@ -176,7 +230,8 @@ func (r *PrometheusAlertHealthCheckReconciler) Reconcile(ctx context.Context, re
 	// Fetch the HealthCheck instance
 	healthCheck := &kuberikcomv1alpha1.HealthCheck{}
 	if err := r.Get(ctx, req.NamespacedName, healthCheck); err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
+			r.polled.Delete(req.NamespacedName)
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Failed to get HealthCheck")
@@ -186,6 +241,12 @@ func (r *PrometheusAlertHealthCheckReconciler) Reconcile(ctx context.Context, re
 	// Check if this is a prometheus-alert health check
 	if healthCheck.Spec.Class == nil || *healthCheck.Spec.Class != HealthCheckClassPrometheusAlert {
 		return ctrl.Result{}, nil
+	}
+
+	// A check generated from a PrometheusAlertCheck reads its settings from the
+	// producer; everything below is the annotation-driven legacy path.
+	if isGenerated(healthCheck) {
+		return r.reconcileGenerated(ctx, healthCheck)
 	}
 
 	// Get Prometheus URL from annotations
@@ -213,12 +274,8 @@ func (r *PrometheusAlertHealthCheckReconciler) Reconcile(ctx context.Context, re
 	query := buildAlertsQuery(alertLabels)
 
 	// Determine time range: from last scrape to now
-	now := time.Now()
-	lastScrape := r.getLastScrapeTime(healthCheck)
-	if lastScrape.IsZero() {
-		// First scrape: look back by the requeue interval
-		lastScrape = now.Add(-r.getRequeueInterval(healthCheck))
-	}
+	now := r.now()
+	lastScrape := r.lookBackStart(healthCheck, now, r.getRequeueInterval(healthCheck))
 
 	// Get alert querier
 	querier := r.AlertQuerier
@@ -234,14 +291,11 @@ func (r *PrometheusAlertHealthCheckReconciler) Reconcile(ctx context.Context, re
 		return r.updatePendingStatus(ctx, healthCheck, errMsg, []observation{}...)
 	}
 
-	// Update last scrape time
-	if err := r.setLastScrapeTime(ctx, healthCheck, now); err != nil {
-		log.Error(err, "Failed to update last scrape time")
-		return ctrl.Result{}, err
-	}
-
 	// Check if any alert is firing in the range
 	healthStatus, message := r.evaluateAlertResult(result, alertLabels)
+	ctx = withVerdict(ctx, healthStatus)
+	var errAt *time.Time
+	healthStatus, message, errAt = withErrorTime(healthStatus, message, activeSeries(result))
 	if n := len(activeSeries(result)); n > obs.Max {
 		message = fmt.Sprintf("%s (%d alerts, showing %d)", message, n, obs.Max)
 	}
@@ -269,9 +323,11 @@ func (r *PrometheusAlertHealthCheckReconciler) Reconcile(ctx context.Context, re
 
 	var failures []kuberikcomv1alpha1.HealthCheckFailure
 	if healthStatus == kuberikcomv1alpha1.HealthStatusUnhealthy {
-		failures = alertFailures(activeSeries(result), alertLabels, healthCheck.Annotations, metav1.NewTime(now))
+		failures = alertFailures(activeSeries(result), alertLabels, healthCheck.Annotations, metav1.NewTime(*errAt))
 	}
-	return r.updateHealthCheckStatusWithFailures(ctx, healthCheck, healthStatus, message, failures, observations...)
+	res, err := r.updateHealthCheckStatusWithFailures(ctx, healthCheck, healthStatus, message, errAt, failures, observations...)
+	r.recordPoll(healthCheck, now, res, err)
+	return res, err
 }
 
 // getPrometheusURL extracts the Prometheus URL from HealthCheck annotations
@@ -367,6 +423,11 @@ func (r *PrometheusAlertHealthCheckReconciler) getCredentials(ctx context.Contex
 		secretName = parts[1]
 	}
 
+	return r.authFromSecret(ctx, secretNamespace, secretName)
+}
+
+// authFromSecret reads bearer or basic credentials from a Secret.
+func (r *PrometheusAlertHealthCheckReconciler) authFromSecret(ctx context.Context, secretNamespace, secretName string) (*prometheusAuth, error) {
 	// Fetch the secret
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, types.NamespacedName{Namespace: secretNamespace, Name: secretName}, secret); err != nil {
@@ -436,46 +497,45 @@ func (r *PrometheusAlertHealthCheckReconciler) evaluateAlertResult(result *prome
 	return kuberikcomv1alpha1.HealthStatusHealthy, fmt.Sprintf("No alerts firing for %s", formatAlertLabels(labels))
 }
 
-// getLastScrapeTime retrieves the last scrape timestamp from the HealthCheck annotation
-func (r *PrometheusAlertHealthCheckReconciler) getLastScrapeTime(healthCheck *kuberikcomv1alpha1.HealthCheck) time.Time {
-	if healthCheck.Annotations == nil {
-		return time.Time{}
+// windowStart is where the look-back window begins when this controller has no
+// poll in memory: the last status write (status.lastEvaluatedTime). A check that has not been evaluated yet falls back
+// to the deprecated last-scrape-time annotation, which is no longer written, and
+// then to one interval back.
+func windowStart(hc *kuberikcomv1alpha1.HealthCheck, now time.Time, interval time.Duration) time.Time {
+	var start time.Time
+	switch {
+	case hc.Status.LastEvaluatedTime != nil:
+		start = hc.Status.LastEvaluatedTime.Time
+	default:
+		if t, err := time.Parse(time.RFC3339, hc.Annotations[AnnotationLastScrapeTime]); err == nil {
+			start = t
+		}
 	}
-
-	lastScrapeStr, exists := healthCheck.Annotations[AnnotationLastScrapeTime]
-	if !exists || lastScrapeStr == "" {
-		return time.Time{}
+	if start.IsZero() {
+		start = now.Add(-interval)
 	}
-
-	t, err := time.Parse(time.RFC3339, lastScrapeStr)
-	if err != nil {
-		return time.Time{}
-	}
-
-	return t
-}
-
-// setLastScrapeTime updates the last scrape timestamp on the HealthCheck annotation
-func (r *PrometheusAlertHealthCheckReconciler) setLastScrapeTime(ctx context.Context, healthCheck *kuberikcomv1alpha1.HealthCheck, t time.Time) error {
-	if healthCheck.Annotations == nil {
-		healthCheck.Annotations = make(map[string]string)
-	}
-
-	healthCheck.Annotations[AnnotationLastScrapeTime] = t.Format(time.RFC3339)
-	return r.Update(ctx, healthCheck)
+	return start
 }
 
 // updatePendingStatus marks the HealthCheck Pending: the check could not be evaluated, so it records no failures.
 func (r *PrometheusAlertHealthCheckReconciler) updatePendingStatus(ctx context.Context, healthCheck *kuberikcomv1alpha1.HealthCheck, newMessage string, observations ...observation) (ctrl.Result, error) {
-	return r.updateHealthCheckStatusWithFailures(ctx, healthCheck, kuberikcomv1alpha1.HealthStatusPending, newMessage, nil, observations...)
+	return r.updateHealthCheckStatusWithFailures(ctx, healthCheck, kuberikcomv1alpha1.HealthStatusPending, newMessage, nil, nil, observations...)
 }
 
 // updateHealthCheckStatusWithFailures is updateHealthCheckStatus plus the
 // firing alerts to record in status.failures. Recorded failures are a witness:
 // they are merged, never dropped here (a Healthy or Pending evaluation passes
 // none and leaves them untouched).
-func (r *PrometheusAlertHealthCheckReconciler) updateHealthCheckStatusWithFailures(ctx context.Context, healthCheck *kuberikcomv1alpha1.HealthCheck, newStatus kuberikcomv1alpha1.HealthStatus, newMessage string, failures []kuberikcomv1alpha1.HealthCheckFailure, observations ...observation) (ctrl.Result, error) {
+func (r *PrometheusAlertHealthCheckReconciler) updateHealthCheckStatusWithFailures(ctx context.Context, healthCheck *kuberikcomv1alpha1.HealthCheck, newStatus kuberikcomv1alpha1.HealthStatus, newMessage string, errAt *time.Time, failures []kuberikcomv1alpha1.HealthCheckFailure, observations ...observation) (ctrl.Result, error) {
+	return r.writeStatus(ctx, healthCheck, r.getRequeueInterval(healthCheck), newStatus, newMessage, errAt, failures, observations...)
+}
+
+// writeStatus records one evaluation. It reads, modifies and writes the whole
+// status, so fields it does not own are kept as they were read, and keeps the health
+// history through bake.Observe.
+func (r *PrometheusAlertHealthCheckReconciler) writeStatus(ctx context.Context, healthCheck *kuberikcomv1alpha1.HealthCheck, requeueAfter time.Duration, newStatus kuberikcomv1alpha1.HealthStatus, newMessage string, errAt *time.Time, failures []kuberikcomv1alpha1.HealthCheckFailure, observations ...observation) (ctrl.Result, error) {
 	now := metav1.Now()
+	before := healthCheck.Status.DeepCopy()
 
 	// Work on the object we already hold: r.Update refreshed it with the new
 	// resourceVersion after the annotation write, whereas re-reading through
@@ -495,10 +555,16 @@ func (r *PrometheusAlertHealthCheckReconciler) updateHealthCheckStatusWithFailur
 		latest.Status.LastChangeTime = &now
 	}
 
-	// Update LastErrorTime if unhealthy
-	if newStatus == kuberikcomv1alpha1.HealthStatusUnhealthy {
-		latest.Status.LastErrorTime = &now
+	// lastErrorTime is the time of the error as the inputs give it (never now),
+	// and only moves forward: it is a witness that survives recovery.
+	if newStatus == kuberikcomv1alpha1.HealthStatusUnhealthy && errAt != nil {
+		if t := metav1.NewTime(*errAt); latest.Status.LastErrorTime == nil || t.After(latest.Status.LastErrorTime.Time) {
+			latest.Status.LastErrorTime = &t
+		}
 	}
+	// An alert check watches the same alert for ever: no identity, only Unhealthy restarts it.
+	floorOnRecovery(&latest.Status, *before, verdictFrom(ctx, newStatus), now.Time, requeueAfter)
+	bake.Observe(&latest.Status, verdictFrom(ctx, newStatus), nil, now.Time, latest.CreationTimestamp.Time)
 	if len(failures) > 0 {
 		latest.Status.Failures = mergeFailures(latest.Status.Failures, failures)
 	}
@@ -510,13 +576,38 @@ func (r *PrometheusAlertHealthCheckReconciler) updateHealthCheckStatusWithFailur
 		latest.Status.Observations = merged
 	}
 
+	// There is no periodic stamp. A check writes status only when something really changed, compared with
+	// the object as it was read: the generic reconciler's reset for a Rollout's attempt (Pending, "Re-check for ...")
+	// differs from any verdict, so it is always overwritten by the next reading. The
+	// bookkeeping that moves with every reading (lastEvaluatedTime, lastNotHealthyTime) is written
+	// with a real change.
+	{
+		cur := latest.Status.DeepCopy()
+		cur.LastEvaluatedTime = before.LastEvaluatedTime
+		cur.LastNotHealthyTime = before.LastNotHealthyTime
+		for i := range cur.Failures { // lastSeenTime moves with every reading
+			for _, old := range before.Failures {
+				if old.Source == cur.Failures[i].Source && old.Kind == cur.Failures[i].Kind {
+					cur.Failures[i].LastSeenTime = old.LastSeenTime
+				}
+			}
+		}
+		if equality.Semantic.DeepEqual(before, cur) {
+			return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		}
+	}
+	latest.Status.LastEvaluatedTime = &now
+
 	// Update the status
 	if err := r.Status().Update(ctx, latest); err != nil {
+		if apierrors.IsConflict(err) {
+			// Written since this reconcile read the check (the generic reconciler's reset for a Rollout's
+			// attempt, say): the verdict computed here comes from a reading older than that write and is
+			// not merged into the fresh object. The reconcile starts over and queries again.
+			return ctrl.Result{Requeue: true}, nil //nolint:staticcheck // SA1019: start over at once, rate limited
+		}
 		return ctrl.Result{}, err
 	}
-
-	// Set requeue interval
-	requeueAfter := r.getRequeueInterval(healthCheck)
 
 	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
@@ -645,4 +736,14 @@ func ignoreOwnBookkeepingUpdates() predicate.Predicate {
 			!equality.Semantic.DeepEqual(strip(e.ObjectOld.GetAnnotations()), strip(e.ObjectNew.GetAnnotations())) ||
 			!equality.Semantic.DeepEqual(e.ObjectOld.GetDeletionTimestamp(), e.ObjectNew.GetDeletionTimestamp())
 	}}
+}
+
+// alertQueryStep is the step of a range query over [start, end]: a sixtieth of
+// the window, between one and fifteen seconds. A window of one poll is sampled
+// as finely as it always was, and a long window (a restart, a long outage of
+// the source) has more points but is capped at 15s, so 24h is 5760 points,
+// under Prometheus' limit of 11000 per series.
+func alertQueryStep(start, end time.Time) time.Duration {
+	step := (end.Sub(start) / 60).Truncate(time.Second)
+	return min(max(step, minAlertQueryStep), maxAlertQueryStep)
 }

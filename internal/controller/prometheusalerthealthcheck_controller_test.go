@@ -688,18 +688,14 @@ var _ = Describe("PrometheusAlertHealthCheck Controller", func() {
 			})
 			Expect(err).NotTo(HaveOccurred())
 
-			By("Verifying that last scrape time was set")
+			By("Verifying that the evaluation time is in status, not in an annotation")
 			updatedHealthCheck := &kuberikcomv1alpha1.HealthCheck{}
 			err = k8sClient.Get(ctx, typeNamespacedName, updatedHealthCheck)
 			Expect(err).NotTo(HaveOccurred())
 
-			lastScrapeStr, exists := updatedHealthCheck.Annotations[AnnotationLastScrapeTime]
-			Expect(exists).To(BeTrue())
-			Expect(lastScrapeStr).NotTo(BeEmpty())
-
-			lastScrape, err := time.Parse(time.RFC3339, lastScrapeStr)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(lastScrape).To(BeTemporally("~", time.Now(), 5*time.Second))
+			Expect(updatedHealthCheck.Annotations).NotTo(HaveKey(AnnotationLastScrapeTime))
+			Expect(updatedHealthCheck.Status.LastEvaluatedTime).NotTo(BeNil())
+			Expect(updatedHealthCheck.Status.LastEvaluatedTime.Time).To(BeTemporally("~", time.Now(), 5*time.Second))
 		})
 
 		It("should handle credentials with bearer token", func() {

@@ -45,7 +45,7 @@ func severityOverride(annotations map[string]string) (kuberikcomv1alpha1.Failure
 // selector labels and severity) are appended in braces so each keeps its own
 // entry. The HealthCheck's kuberik.com/severity annotation, when valid,
 // overrides every alert's own severity.
-func alertFailures(series []alertSeries, selector, annotations map[string]string, now metav1.Time) []kuberikcomv1alpha1.HealthCheckFailure {
+func alertFailures(series []alertSeries, selector, annotations map[string]string, fallback metav1.Time) []kuberikcomv1alpha1.HealthCheckFailure {
 	override, hasOverride := severityOverride(annotations)
 
 	distinguishing := func(s alertSeries) map[string]string {
@@ -90,13 +90,17 @@ func alertFailures(series []alertSeries, selector, annotations map[string]string
 		if hasOverride {
 			sev = override
 		}
+		seen := fallback
+		if s.at != nil {
+			seen = metav1.NewTime(*s.at)
+		}
 		out = append(out, kuberikcomv1alpha1.HealthCheckFailure{
 			Source:        truncate(source, maxFailureSourceLen),
 			Kind:          kuberikcomv1alpha1.FailureKindAlert,
 			Severity:      sev,
 			Reason:        "AlertFiring",
 			Message:       truncate(msg, 256),
-			FirstSeenTime: now,
+			FirstSeenTime: seen,
 		})
 	}
 	return out
@@ -111,13 +115,14 @@ func truncate(s string, n int) string {
 
 // mergeFailures folds the failures seen now into the recorded ones (the
 // witness). Entries are keyed by source and kind and keep their first-seen time;
-// entries no longer firing stay, so the list shrinks only when rollout-controller
-// resets it at the next deploy or retry. At most maxFailures are kept, oldest
+// entries no longer firing stay. At most maxFailures are kept, oldest
 // first. Mirrors rollout-controller's mergeFailures.
 func mergeFailures(recorded, current []kuberikcomv1alpha1.HealthCheckFailure) []kuberikcomv1alpha1.HealthCheckFailure {
 	out := make([]kuberikcomv1alpha1.HealthCheckFailure, len(recorded))
 	copy(out, recorded)
+	seen := metav1.Now() // still present in this reading
 	for _, f := range current {
+		f.LastSeenTime = &seen
 		idx := -1
 		for i := range out {
 			if out[i].Source == f.Source && out[i].Kind == f.Kind {
