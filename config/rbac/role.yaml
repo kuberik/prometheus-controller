@@ -16,7 +16,10 @@ rules:
   - kuberik.com
   resources:
   - healthchecks
+  - prometheusalertchecks
   verbs:
+  - create
+  - delete
   - get
   - list
   - patch
@@ -26,7 +29,22 @@ rules:
   - kuberik.com
   resources:
   - healthchecks/status
+  - prometheusalertchecks/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - prometheusalertchecks/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - kuberik.com
+  resources:
+  - prometheusproviders
+  verbs:
+  - get
+  - list
+  - watch

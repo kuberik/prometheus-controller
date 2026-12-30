@@ -6,6 +6,7 @@ cliVersion: 4.10.1
 domain: kuberik.com
 layout:
 - go.kubebuilder.io/v4
+multigroup: true
 projectName: prometheus-controller
 repo: github.com/kuberik/prometheus-controller
 resources:
@@ -15,5 +16,20 @@ resources:
   group: kuberik.com
   kind: PrometheusAlertHealthCheck
   path: github.com/kuberik/rollout-controller/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: kuberik.com
+  kind: PrometheusProvider
+  path: github.com/kuberik/prometheus-controller/api/v1alpha1
+  version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: kuberik.com
+  kind: PrometheusAlertCheck
+  path: github.com/kuberik/prometheus-controller/api/v1alpha1
   version: v1alpha1
 version: "3"

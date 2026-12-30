@@ -1,0 +1,222 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: prometheusalertchecks.kuberik.com
+spec:
+  group: kuberik.com
+  names:
+    kind: PrometheusAlertCheck
+    listKind: PrometheusAlertCheckList
+    plural: prometheusalertchecks
+    singular: prometheusalertcheck
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: PrometheusAlertCheck generates one HealthCheck of class prometheus-alert.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: PrometheusAlertCheckSpec defines the desired state of PrometheusAlertCheck.
+            properties:
+              alertLabels:
+                additionalProperties:
+                  type: string
+                description: AlertLabels selects alerts by label, in addition to alertname.
+                type: object
+              alertname:
+                description: |-
+                  Alertname selects the alerting rule by name. When set, a Prometheus that
+                  has not loaded a rule of that name leaves the check Pending, never Healthy.
+                type: string
+              bake:
+                description: |-
+                  Bake is copied to the generated HealthCheck's spec.bake. The generated
+                  HealthCheck also carries this object's labels and annotations (continuously
+                  synced, without kubectl and flux bookkeeping keys).
+                properties:
+                  minTime:
+                    description: |-
+                      MinTime is the floor for Time when a Rollout shortens the bake of a patch release with
+                      spec.patches.bakePercent (a release is marked as a patch by the release source, which
+                      comes with patch releases). It has no effect otherwise. It must not exceed Time.
+                    type: string
+                  time:
+                    description: |-
+                      Time is how long the check must have been healthy about what it observes
+                      (status.healthySince; a Pending reading does not stop the clock, a real change
+                      in what is observed restarts it) before it counts as baked. Must be greater
+                      than zero.
+                    type: string
+                  timeout:
+                    description: |-
+                      Timeout is the deadline for the whole bake, counted from the attempt's start (the
+                      deploy, or the retry that followed it) or, when that is later, from the moment the
+                      objects the check watches first went from none to some (status.observed.filledAt: a Kruise
+                      step check has no pods before its step). The first fill of the attempt counts: a set that
+                      empties and fills again does not move the deadline. The check must be Baked by the deadline, or the bake fails
+                      with reason TimedOut. It is
+                      absolute, not extra time on top of Time, and must be greater than Time (and
+                      MinTime). A bake that can only end after the deadline fails at the deadline. Patch
+                      scaling (spec.patches.bakePercent) shortens the bake length, never the timeout.
+                      Without a timeout the check waits, except that a check with a fresh Unhealthy
+                      reading and no error after the attempt's start (an alert still firing from
+                      before it, or one that turned Unhealthy with an older error time) gets a
+                      default of 10 minutes from the attempt's start.
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: minTime must not exceed time
+                  rule: '!has(self.time) || !has(self.minTime) || duration(self.minTime)
+                    <= duration(self.time)'
+                - message: time must be greater than zero
+                  rule: '!has(self.time) || duration(self.time) > duration(''0s'')'
+                - message: 'timeout must be greater than time: it is the deadline
+                    for the whole bake, counted from the attempt''s start, not extra
+                    time on top of it'
+                  rule: '!has(self.timeout) || !has(self.time) || duration(self.timeout)
+                    > duration(self.time)'
+                - message: 'timeout must be greater than minTime: it is the deadline
+                    for the whole bake, counted from the attempt''s start'
+                  rule: '!has(self.timeout) || !has(self.minTime) || duration(self.timeout)
+                    > duration(self.minTime)'
+              observation:
+                description: Observation configures the measured value shown for the
+                  check.
+                properties:
+                  direction:
+                    description: Direction says which side of Limit is unhealthy.
+                    enum:
+                    - Above
+                    - Below
+                    type: string
+                  limit:
+                    description: Limit is the value at which the alert fires, a decimal
+                      such as "0.05".
+                    type: string
+                  name:
+                    description: Name of the observation. Defaults to the alertname.
+                    type: string
+                  unit:
+                    description: Unit of the value, for example Ratio.
+                    type: string
+                type: object
+              providerRef:
+                description: |-
+                  ProviderRef names the PrometheusProvider to ask. Unset uses the provider
+                  named "default" in the check's namespace, else in "monitoring".
+                properties:
+                  name:
+                    description: Name of the provider.
+                    minLength: 1
+                    type: string
+                  namespace:
+                    description: Namespace of the provider. Defaults to the check's
+                      namespace.
+                    type: string
+                required:
+                - name
+                type: object
+            type: object
+            x-kubernetes-validations:
+            - message: alertname or alertLabels is required
+              rule: (has(self.alertname) && size(self.alertname) > 0) || (has(self.alertLabels)
+                && size(self.alertLabels) > 0)
+          status:
+            description: PrometheusAlertCheckStatus defines the observed state of
+              PrometheusAlertCheck.
+            properties:
+              conditions:
+                description: |-
+                  Conditions of the check. Ready is True once the HealthCheck exists and
+                  matches the spec.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              healthCheckName:
+                description: HealthCheckName is the HealthCheck generated for this
+                  check.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

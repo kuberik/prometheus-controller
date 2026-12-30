@@ -1,0 +1,81 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: prometheusproviders.kuberik.com
+spec:
+  group: kuberik.com
+  names:
+    kind: PrometheusProvider
+    listKind: PrometheusProviderList
+    plural: prometheusproviders
+    singular: prometheusprovider
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          PrometheusProvider holds the connection settings of one Prometheus. A provider
+          named "default" in a check's namespace, or in "monitoring", is what checks
+          without a providerRef use.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: PrometheusProviderSpec is how to reach one Prometheus.
+            properties:
+              address:
+                description: |-
+                  Address is the base URL of the Prometheus API, for example
+                  http://prometheus.monitoring:9090.
+                minLength: 1
+                type: string
+              credentialsRef:
+                description: |-
+                  CredentialsRef names a Secret in the provider's namespace with either a
+                  "token" key (bearer) or "username" and "password" keys (basic auth).
+                  Unset means no authentication.
+                properties:
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                type: object
+                x-kubernetes-map-type: atomic
+              interval:
+                default: 30s
+                description: |-
+                  Interval is how often the checks using this provider are evaluated.
+                  Defaults to 30s; values under 5s count as 5s.
+                type: string
+            required:
+            - address
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true

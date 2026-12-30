@@ -1,0 +1,13 @@
+apiVersion: kuberik.com/v1alpha1
+kind: PrometheusAlertCheck
+metadata:
+  name: api-errors
+  namespace: shop
+  labels: {app: api}
+spec:
+  # providerRef unset: the provider named "default" in this namespace, else in "monitoring".
+  alertname: ApiErrorRate
+  alertLabels: {service: api}
+  observation: {limit: "0.05", direction: Above, unit: Ratio}
+  # timeout: the deadline for the whole bake from the attempt's start (greater than time)
+  bake: {time: 30m, minTime: 15m, timeout: 75m}

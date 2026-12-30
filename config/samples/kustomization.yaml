@@ -1,0 +1,5 @@
+## Append samples of your project ##
+resources:
+- v1alpha1_prometheusprovider.yaml
+- v1alpha1_prometheusalertcheck.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

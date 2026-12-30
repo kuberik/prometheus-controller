@@ -1,0 +1,10 @@
+apiVersion: kuberik.com/v1alpha1
+kind: PrometheusProvider
+metadata:
+  name: default
+  namespace: monitoring
+spec:
+  address: http://prometheus.monitoring:9090
+  interval: 30s
+  # credentialsRef:
+  #   name: prometheus-credentials   # Secret with "token", or "username" + "password"

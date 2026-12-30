@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -43,6 +44,9 @@ type promRule struct {
 type promAlert struct {
 	Labels map[string]string `json:"labels"`
 	State  string            `json:"state"`
+	// ActiveAt is when the alert became active (pending, then firing). Only
+	// /api/v1/alerts and the rules API carry it.
+	ActiveAt *time.Time `json:"activeAt,omitempty"`
 	// Value is the evaluated value of the rule expression, e.g. "1.2e+01".
 	Value string `json:"value"`
 	// full is the alert's labels merged with its rule's name and labels. Set
@@ -96,7 +100,7 @@ func (q *DefaultAlertQuerier) QueryRules(ctx context.Context, prometheusURL stri
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal rules response: %w", err)
 	}
-	if parsed.Status != "success" {
+	if parsed.Status != statusSuccess {
 		return nil, fmt.Errorf("prometheus rules query failed: %s (%s)", parsed.Error, parsed.ErrorType)
 	}
 	var rules []promRule
@@ -313,6 +317,10 @@ const alertStatePending = "pending"
 type alertSeries struct {
 	labels map[string]string
 	firing bool
+	// at is when the alert was seen firing, from Prometheus itself: the newest
+	// sample with value 1 of a range result, or the alert's activeAt. Nil when
+	// the input carries no time. It is never filled in with now.
+	at *time.Time
 }
 
 // activeSeries lists the alerts that are firing (value 1 at some point in the
@@ -341,11 +349,18 @@ func activeSeries(result *prometheusQueryResponse) []alertSeries {
 			}
 		}
 		key := formatAlertLabels(labels)
+		var at *time.Time
+		if firing {
+			at = newestFiringSample(s.Value, s.Values)
+		}
 		if prev, ok := byKey[key]; ok {
 			prev.firing = prev.firing || firing
+			if at != nil && (prev.at == nil || at.After(*prev.at)) {
+				prev.at = at
+			}
 			continue
 		}
-		byKey[key] = &alertSeries{labels: labels, firing: firing}
+		byKey[key] = &alertSeries{labels: labels, firing: firing, at: at}
 		order = append(order, key)
 	}
 	out := make([]alertSeries, 0, len(order))
@@ -353,6 +368,46 @@ func activeSeries(result *prometheusQueryResponse) []alertSeries {
 		out = append(out, *byKey[k])
 	}
 	return out
+}
+
+// newestFiringSample is the time of the newest sample with value 1 (the instant
+// value of a vector, or the samples of a range), nil when there is none or it
+// carries no usable timestamp.
+func newestFiringSample(value []interface{}, values [][]interface{}) *time.Time {
+	var best *time.Time
+	consider := func(v []interface{}) {
+		if len(v) < 2 {
+			return
+		}
+		if s, ok := v[1].(string); !ok || s != "1" {
+			return
+		}
+		f, ok := v[0].(float64)
+		if !ok || f <= 0 {
+			return
+		}
+		t := time.Unix(int64(f), int64((f-float64(int64(f)))*1e9)).UTC()
+		if best == nil || t.After(*best) {
+			best = &t
+		}
+	}
+	consider(value)
+	for _, v := range values {
+		consider(v)
+	}
+	return best
+}
+
+// errorTime is the newest time any firing series carries: the time of the error
+// the check reports. False when no firing series has one.
+func errorTime(series []alertSeries) (time.Time, bool) {
+	var best time.Time
+	for _, s := range series {
+		if s.firing && s.at != nil && s.at.After(best) {
+			best = *s.at
+		}
+	}
+	return best, !best.IsZero()
 }
 
 func seriesHasValueOne(value []interface{}, values [][]interface{}) bool {
@@ -442,3 +497,6 @@ func seriesValue(snap *alertSnapshot, s alertSeries, cfg observationConfig) (flo
 	}
 	return worstValue(values, cfg.Direction)
 }
+
+// statusSuccess is the status Prometheus gives an answer it could evaluate.
+const statusSuccess = "success"
