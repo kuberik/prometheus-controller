@@ -3,7 +3,7 @@ module github.com/kuberik/prometheus-controller
 go 1.27.0
 
 require (
-	github.com/kuberik/rollout-controller v0.11.1-0.20261127120716-08cdd28e38a8
+	github.com/kuberik/rollout-controller v0.11.1-0.20261230162439-9daae438d9c9
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.44.0
 	k8s.io/api v0.37.1

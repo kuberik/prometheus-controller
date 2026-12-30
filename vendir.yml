@@ -6,6 +6,6 @@ directories:
       - path: kuberik
         git:
           url: https://github.com/kuberik/rollout-controller
-          ref: 1e445713587c8ab042dd40fd22e725743c038ee6
+          ref: 9daae438d9c9b4fafd7bc589deab39f976811c4e
           subPath: config/crd/bases
         newRootPath: .
