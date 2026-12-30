@@ -15,7 +15,7 @@ import (
 )
 
 // The look-back window covers the time since this controller's previous
-// persisted poll of the check, at a fixed fine step, however long the check
+// persisted poll of the check, at a step of a sixtieth of the window between 1s and 15s, however long the check
 // has been steady (a steady check writes no status, so lastEvaluatedTime does
 // not move). These specs drive a fake clock against a fake Prometheus that
 // answers query_range from the requested start, end and step.
@@ -104,9 +104,9 @@ var _ = Describe("alert look-back window", func() {
 				Expect(hc.Status.LastErrorTime.Time).To(BeTemporally(">=", polled.Add(7*time.Second)))
 				Expect(hc.Status.LastErrorTime.Time).To(BeTemporally("<", polled.Add(37*time.Second)))
 				q := lastQuery()
-				Expect(q.step).To(Equal(alertQueryStep))
-				Expect(q.start).To(BeTemporally("~", polled, alertQueryStep), "from the previous poll, not from the last change")
-				Expect(q.end.Sub(q.start)).To(BeNumerically("<", time.Minute+alertQueryStep))
+				Expect(q.step).To(Equal(time.Second), "a window of one poll is sampled as finely as before")
+				Expect(q.start).To(BeTemporally("~", polled, maxAlertQueryStep), "from the previous poll, not from the last change")
+				Expect(q.end.Sub(q.start)).To(BeNumerically("<", time.Minute+maxAlertQueryStep))
 			})
 
 			It("catches a firing in the gap of a restart, from lastEvaluatedTime", func() {
@@ -119,8 +119,8 @@ var _ = Describe("alert look-back window", func() {
 				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
 				Expect(hc.Status.LastErrorTime.Time).To(BeTemporally("~", base.Add(time.Hour), 30*time.Second))
 				q := lastQuery()
-				Expect(q.step).To(Equal(alertQueryStep))
-				Expect(q.start).To(BeTemporally("~", base, alertQueryStep))
+				Expect(q.step).To(Equal(maxAlertQueryStep), "a window of hours is capped at 15s")
+				Expect(q.start).To(BeTemporally("~", base, maxAlertQueryStep))
 			})
 
 			It("after a restart reaches back at most 24h, even from a status 30 days old", func() {
@@ -135,17 +135,17 @@ var _ = Describe("alert look-back window", func() {
 				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
 				Expect(hc.Status.LastErrorTime.Time).To(BeTemporally("~", base.Add(-12*time.Hour), 30*time.Second), "the firing inside the cap; the one before it is out of reach")
 				q := lastQuery()
-				Expect(q.start).To(BeTemporally("~", base.Add(-24*time.Hour), alertQueryStep))
+				Expect(q.start).To(BeTemporally("~", base.Add(-24*time.Hour), maxAlertQueryStep))
 				Expect(q.end.Sub(q.start)/q.step).To(BeNumerically("<", 11000), "within Prometheus' points per series")
 			})
 
 			It("catches a firing as short as one step wherever it falls on the grid", func() {
 				hc := evaluate()
 				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
-				for off := time.Duration(0); off < alertQueryStep; off += time.Second {
+				for off := time.Duration(0); off < maxAlertQueryStep; off += time.Second {
 					from := clock.Add(5*time.Second + off)
 					prom.mu.Lock()
-					prom.firings = []firingInterval{{from, from.Add(alertQueryStep)}}
+					prom.firings = []firingInterval{{from, from.Add(maxAlertQueryStep)}}
 					prom.mu.Unlock()
 					clock = clock.Add(time.Minute)
 					hc = evaluate()
@@ -164,7 +164,7 @@ var _ = Describe("alert look-back window", func() {
 				hc := evaluate()
 				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
 				from := clock.Add(3 * time.Second)
-				prom.addFiring(from, from.Add(alertQueryStep))
+				prom.addFiring(from, from.Add(maxAlertQueryStep))
 				for i := 0; i < 4; i++ { // windows of 7s
 					clock = clock.Add(7 * time.Second)
 					hc = evaluate()
@@ -172,6 +172,41 @@ var _ = Describe("alert look-back window", func() {
 				Expect(hc.Status.LastErrorTime).NotTo(BeNil(), "some window sampled it; the witness stays after recovery")
 				Expect(hc.Status.LastErrorTime.Time).To(BeTemporally(">=", from))
 			})
+
+			It("catches a firing of a few seconds inside an ordinary one-poll window", func() {
+				hc := evaluate()
+				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusHealthy))
+				from := clock.Add(10*time.Second + 300*time.Millisecond)
+				prom.addFiring(from, from.Add(3*time.Second))
+				clock = clock.Add(30 * time.Second)
+				hc = evaluate()
+				Expect(hc.Status.Status).To(Equal(rolloutv1alpha1.HealthStatusUnhealthy))
+				Expect(lastQuery().step).To(BeNumerically("<=", time.Second))
+			})
 		})
 	}
+})
+
+var _ = Describe("alert query step", func() {
+	t0 := time.Unix(1_800_000_000, 0)
+	DescribeTable("is a sixtieth of the window, between 1s and 15s",
+		func(window, want time.Duration) {
+			Expect(alertQueryStep(t0, t0.Add(window))).To(Equal(want))
+		},
+		Entry("a poll-interval window", 30*time.Second, time.Second),
+		Entry("under a minute", 45*time.Second, time.Second),
+		Entry("three minutes", 3*time.Minute, 3*time.Second),
+		Entry("fifteen minutes", 15*time.Minute, 15*time.Second),
+		Entry("a restart gap of hours", 3*time.Hour, maxAlertQueryStep),
+		Entry("the 24h cap", 24*time.Hour, maxAlertQueryStep),
+	)
+
+	It("keeps the 24h window under Prometheus' points per series", func() {
+		Expect(24 * time.Hour / alertQueryStep(t0, t0.Add(24*time.Hour))).To(BeNumerically("<", 11000))
+	})
+
+	It("samples a window of one poll finely enough to see a firing of a few seconds", func() {
+		step := alertQueryStep(t0, t0.Add(30*time.Second))
+		Expect(step).To(BeNumerically("<", 3*time.Second))
+	})
 })

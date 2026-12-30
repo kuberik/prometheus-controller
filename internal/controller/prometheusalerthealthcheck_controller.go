@@ -68,14 +68,15 @@ const (
 )
 
 const (
-	// alertQueryStep is the resolution of the ALERTS range query. The smallest
-	// firing a window can miss is one that lasts less than this; an ALERTS
-	// series also lasts at least one rule evaluation, so a rule evaluated
-	// every 15s or slower is always seen.
-	alertQueryStep = 15 * time.Second
+	// minAlertQueryStep and maxAlertQueryStep bound the resolution of the ALERTS
+	// range query (see alertQueryStep): as fine as one second for a window of
+	// about a minute or less, never coarser than 15s however long the window is.
+	// A firing that lasts at least maxAlertQueryStep is always seen.
+	minAlertQueryStep = time.Second
+	maxAlertQueryStep = 15 * time.Second
 	// maxLookBack bounds how far back a window reaches when this controller has
 	// no record of its previous poll (after a restart) or has not been able to
-	// query for a long time: 24h is 5760 points at alertQueryStep.
+	// query for a long time: 24h is 5760 points at maxAlertQueryStep.
 	maxLookBack = 24 * time.Hour
 )
 
@@ -125,13 +126,7 @@ func (q *DefaultAlertQuerier) QueryAlerts(ctx context.Context, prometheusURL, qu
 	params := url.Values{}
 	params.Set("query", query)
 	params.Set("end", fmt.Sprintf("%d", end.Unix()))
-	// The step is fixed. Consecutive windows are contiguous (each starts where
-	// the previous ended and samples its own start), so the sample times of all
-	// windows are never more than one step apart: a firing that lasts at least
-	// one step is sampled by some window. A longer window only has more points
-	// (the look-back is capped at maxLookBack, far below Prometheus' 11000
-	// points per series).
-	stepSeconds := int64(alertQueryStep / time.Second)
+	stepSeconds := int64(alertQueryStep(start, end) / time.Second)
 	params.Set("start", fmt.Sprintf("%d", start.Unix()))
 	params.Set("step", fmt.Sprintf("%d", stepSeconds))
 	u.RawQuery = params.Encode()
@@ -741,4 +736,14 @@ func ignoreOwnBookkeepingUpdates() predicate.Predicate {
 			!equality.Semantic.DeepEqual(strip(e.ObjectOld.GetAnnotations()), strip(e.ObjectNew.GetAnnotations())) ||
 			!equality.Semantic.DeepEqual(e.ObjectOld.GetDeletionTimestamp(), e.ObjectNew.GetDeletionTimestamp())
 	}}
+}
+
+// alertQueryStep is the step of a range query over [start, end]: a sixtieth of
+// the window, between one and fifteen seconds. A window of one poll is sampled
+// as finely as it always was, and a long window (a restart, a long outage of
+// the source) has more points but is capped at 15s, so 24h is 5760 points,
+// under Prometheus' limit of 11000 per series.
+func alertQueryStep(start, end time.Time) time.Duration {
+	step := (end.Sub(start) / 60).Truncate(time.Second)
+	return min(max(step, minAlertQueryStep), maxAlertQueryStep)
 }
